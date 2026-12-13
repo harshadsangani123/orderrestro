@@ -3,7 +3,10 @@ BEGIN;
 -- Only live or financially significant attempts need their order. Terminal
 -- attempts may already outlive it, including rows restored from older backups.
 CREATE OR REPLACE FUNCTION require_gateway_order() RETURNS trigger
-LANGUAGE plpgsql SET app.sync_origin = '__skip' AS $$
+LANGUAGE plpgsql AS $$
+DECLARE
+  prev_origin text;
+  order_found boolean;
 BEGIN
   IF NOT (NEW.status::text = ANY(TG_ARGV)) THEN RETURN NULL; END IF;
   IF TG_OP = 'UPDATE' AND OLD."orderId" = NEW."orderId"
@@ -11,10 +14,17 @@ BEGIN
 
   -- Take a parent row lock and create an MVCC version. A DELETE with an
   -- older REPEATABLE READ snapshot must retry, even if the child committed
-  -- before the DELETE began. No business field changes. The function-local
-  -- sync setting suppresses only this synthetic update, not the gateway row.
+  -- before the DELETE began. No business field changes. The sync setting is
+  -- set around this synthetic update only and restored right after, so it
+  -- does not suppress the gateway row. (Not a function-level SET clause:
+  -- that needs superuser for a custom parameter, which managed Postgres
+  -- such as Neon or Supabase does not grant.)
+  prev_origin := current_setting('app.sync_origin', true);
+  PERFORM set_config('app.sync_origin', '__skip', true);
   UPDATE orders SET "updatedAt" = "updatedAt" WHERE id = NEW."orderId";
-  IF NOT FOUND THEN
+  order_found := FOUND;
+  PERFORM set_config('app.sync_origin', coalesce(prev_origin, ''), true);
+  IF NOT order_found THEN
     RAISE foreign_key_violation USING CONSTRAINT = 'gateway_order_history',
       MESSAGE = format('insert or update on table "%s" violates foreign key constraint "gateway_order_history"', TG_TABLE_NAME),
       DETAIL = 'Protected gateway activity requires an existing order.';
